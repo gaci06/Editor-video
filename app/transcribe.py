@@ -19,13 +19,33 @@ def _modelo(nombre):
     return _cache[nombre]
 
 
+def _audio_para_whisper(ruta):
+    """Lee el WAV mono de 16 kHz que prepara FFmpeg y lo pasa como array.
+
+    Así no usamos el lector de audio de faster-whisper, que se rompe con
+    PyAV >= 15 (open() got an unexpected keyword argument 'metadata_errors').
+    """
+    import wave
+    import numpy as np
+    ruta = Path(ruta)
+    if ruta.suffix.lower() != ".wav":
+        return str(ruta)
+    with wave.open(str(ruta), "rb") as w:
+        if w.getsampwidth() != 2 or w.getframerate() != 16000:
+            return str(ruta)
+        datos = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16)
+        if w.getnchannels() > 1:
+            datos = datos.reshape(-1, w.getnchannels()).mean(axis=1)
+    return datos.astype(np.float32) / 32768.0
+
+
 def transcribir(ruta_audio, modelo="small", idioma="es", pista=None, es_cancion=False, progreso=None):
     """Devuelve una lista de palabras [{w, t0, t1}]."""
     if progreso:
         progreso(0.02, f"Cargando modelo de voz '{modelo}' (la primera vez se descarga)")
     m = _modelo(modelo)
     segmentos, info = m.transcribe(
-        str(ruta_audio),
+        _audio_para_whisper(ruta_audio),
         language=idioma or None,
         word_timestamps=True,
         vad_filter=not es_cancion,       # en canciones el VAD corta trozos cantados

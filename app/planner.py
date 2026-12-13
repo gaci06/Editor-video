@@ -169,11 +169,44 @@ def plan_automatico(clips, analisis, duracion):
     return plan
 
 
+def ajustar_a_frases(plan, analisis):
+    """Mueve el inicio y el final de la canción para que coincidan con frases de la letra.
+
+    Así el vídeo no empieza con «…rociados con alquitrán» ni acaba en mitad de una palabra.
+    El inicio se mueve como mucho 6 s y la duración un 15 % (mínimo 2 s) respecto a lo pedido.
+    """
+    can = analisis.get("cancion")
+    lineas = analisis.get("lineas_cancion") or []
+    dur = float(plan.get("duracion") or 0)
+    if not can or not lineas or not dur:
+        return plan
+    total = float(can["duracion"])
+    ini = float(plan.get("inicio_cancion") or 0)
+    ls = sorted(((float(l["inicio"]), float(l["fin"])) for l in lineas), key=lambda x: x[0])
+    # Hueco antes y después de cada frase, sin pisar la frase vecina
+    entradas = [(max(ls[k - 1][1] if k else 0.0, i0 - 0.2), i0) for k, (i0, _) in enumerate(ls)]
+    salidas = [min(ls[k + 1][0] if k + 1 < len(ls) else total, f + 0.4) for k, (_, f) in enumerate(ls)]
+    cerca = [(e, i0) for e, i0 in entradas if abs(i0 - ini) <= 6]
+    if cerca:
+        ini = max(0.0, min(cerca, key=lambda x: (abs(x[1] - ini), x[1] > ini))[0])
+    objetivo = ini + dur
+    margen = max(2.0, dur * 0.15)
+    finales = [f for f in salidas if f > ini + 3 and abs(f - objetivo) <= margen]
+    if finales:
+        objetivo = min(finales, key=lambda x: abs(x - (ini + dur)))
+    objetivo = min(objetivo, total)
+    plan["inicio_cancion"] = round(ini, 2)
+    plan["duracion"] = round(max(1.0, objetivo - ini), 2)
+    return plan
+
+
 def planificar(clips, analisis, peticion, formato, duracion, plan_actual=None):
     clave = os.environ.get("ANTHROPIC_API_KEY", "").strip()
     if not clave:
-        base = plan_actual or plan_automatico(clips, analisis, duracion)
-        return validar(base, clips, analisis), "sin_ia"
+        if plan_actual:
+            return validar(plan_actual, clips, analisis), "sin_ia"
+        plan = validar(plan_automatico(clips, analisis, duracion), clips, analisis)
+        return validar(ajustar_a_frases(plan, analisis), clips, analisis), "sin_ia"
     import anthropic
     cliente = anthropic.Anthropic(api_key=clave)
     resp = cliente.messages.create(
@@ -186,4 +219,7 @@ def planificar(clips, analisis, peticion, formato, duracion, plan_actual=None):
     bruto = _extraer_json(texto)
     if duracion and not plan_actual:
         bruto["duracion"] = duracion  # lo que pide el usuario manda
-    return validar(bruto, clips, analisis, base=plan_actual), "ia"
+    plan = validar(bruto, clips, analisis, base=plan_actual)
+    if not plan_actual or plan.get("inicio_cancion") != plan_actual.get("inicio_cancion"):
+        plan = validar(ajustar_a_frases(plan, analisis), clips, analisis, base=plan_actual)
+    return plan, "ia"

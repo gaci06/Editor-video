@@ -187,6 +187,27 @@ def actualizar(pid: str, datos: dict):
     return p
 
 
+def _analizar_tramos(clip):
+    """Guarda en el clip qué partes son negras, planas o con acción (ver montaje._Selector)."""
+    if "tramos" in clip:
+        return False
+    try:
+        clip["tramos"] = media.analizar_tramos(clip["ruta"])
+    except Exception as e:  # noqa: BLE001 - si falla, el montaje usa el método antiguo
+        print(f"No pude analizar {clip.get('nombre')}: {e}")
+        clip["tramos"] = None
+    return True
+
+
+def _asegurar_tramos(p, progreso):
+    pendientes = [c for c in p["clips"] if "tramos" not in c]
+    for n, c in enumerate(pendientes):
+        progreso(0.80, f"Buscando las mejores partes de los clips ({n + 1}/{len(pendientes)})")
+        _analizar_tramos(c)
+    if pendientes:
+        guardar(p)
+
+
 @app.post("/api/proyectos/{pid}/clips")
 async def subir_clips(pid: str, archivos: list[UploadFile] = File(...)):
     d = _dir(pid)
@@ -205,8 +226,10 @@ async def subir_clips(pid: str, archivos: list[UploadFile] = File(...)):
         except Exception as e:  # noqa: BLE001
             destino.unlink(missing_ok=True)
             raise HTTPException(400, f"'{a.filename}' no parece un vídeo válido ({e})")
-        p["clips"].append({"nombre": a.filename, "ruta": str(destino),
-                           "miniatura": f"/media/{pid}/clips/{mini.name}", **info})
+        clip = {"nombre": a.filename, "ruta": str(destino),
+                "miniatura": f"/media/{pid}/clips/{mini.name}", **info}
+        _analizar_tramos(clip)
+        p["clips"].append(clip)
     guardar(p)
     return p
 
@@ -334,6 +357,7 @@ def trabajo_crear(pid, peticion_cambio, progreso):
         raise RuntimeError("Añade al menos un vídeo")
     media.comprobar_ffmpeg()
     _analizar_cancion(p, progreso)
+    _asegurar_tramos(p, progreso)
     progreso(0.82, "La IA está decidiendo el montaje" if os.environ.get("ANTHROPIC_API_KEY") else "Preparando montaje automático")
     plan_actual = p["plan"] if peticion_cambio else None
     peticion = peticion_cambio or p.get("peticion", "")
@@ -377,6 +401,7 @@ def cambiar(pid: str, datos: dict):
 
 def trabajo_remontar(pid, datos, progreso):
     p = leer(pid)
+    _asegurar_tramos(p, progreso)
     plan = planner.validar({**p["plan"], **datos}, p["clips"], p["analisis"], base=p["plan"])
     anterior = p["plan"]
     plan = _preparar_plan(p, plan)

@@ -59,6 +59,51 @@ def analizar(ruta):
     return datos
 
 
+def analizar_tramos(ruta, max_muestras=240):
+    """Muestrea fotogramas clave del clip para saber qué partes merecen la pena.
+
+    Solo decodifica un fotograma por salto (keyframe), así que tarda segundos
+    incluso con clips largos en AV1/4K. Devuelve, por cada muestra: tiempo,
+    luz media (0-255), contraste y movimiento respecto a la muestra anterior.
+    """
+    import av  # viene con faster-whisper
+    with av.open(str(ruta)) as c:
+        s = c.streams.video[0]
+        s.thread_type = "AUTO"
+        if c.duration:
+            dur = c.duration / 1e6
+        elif s.duration:
+            dur = float(s.duration * s.time_base)
+        else:
+            return None
+        base = s.start_time or 0
+        paso = max(1.0, dur / max_muestras)
+        vistos, t = {}, 0.0
+        while t < dur:
+            try:
+                c.seek(int(t / s.time_base) + base, stream=s, backward=True)
+                for fr in c.decode(s):
+                    if fr.time is not None:
+                        ft = round(float(fr.time), 2)
+                        if ft not in vistos:
+                            vistos[ft] = fr.reformat(width=32, height=18, format="gray").to_ndarray().astype(np.float32)
+                    break
+            except (av.error.FFmpegError, StopIteration):  # tramo corrupto: seguimos
+                pass
+            t += paso
+    if not vistos:
+        return None
+    tiempos, luz, contraste, mov = [], [], [], []
+    prev = None
+    for ft, img in sorted(vistos.items()):
+        tiempos.append(ft)
+        luz.append(round(float(img.mean()), 1))
+        contraste.append(round(float(img.std()), 1))
+        mov.append(round(float(np.abs(img - prev).mean()), 1) if prev is not None else 0.0)
+        prev = img
+    return {"t": tiempos, "luz": luz, "contraste": contraste, "mov": mov}
+
+
 def miniatura(ruta, destino, segundo=0.5):
     _run(["ffmpeg", "-y", "-v", "error", "-ss", str(segundo), "-i", str(ruta),
           "-frames:v", "1", "-vf", "scale=240:-2", str(destino)])

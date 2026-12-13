@@ -6,6 +6,8 @@ Sin API key se usa un plan automático razonable.
 import json
 import os
 import re
+import time
+from pathlib import Path
 
 from .subtitles import ESTILO_POR_DEFECTO, FUENTES, PRESETS
 
@@ -40,6 +42,7 @@ y lo que el usuario pide. Devuelves SOLO un objeto JSON (sin texto alrededor, si
 
 Reglas:
 - Respeta lo que el usuario pida aunque contradiga estas sugerencias.
+- JSON estricto: en los campos numéricos pon solo números (nada de cuentas ni texto), sin comentarios.
 - Ajusta el estilo a la canción: canción enérgica -> cortes rápidos, preset tiktok o palabra, colores intensos; balada -> cortes lentos, karaoke o frase, fade.
 - Si hay letra, colócala en un tramo donde haya letra que se entienda (salvo que pida otra cosa).
 - Nunca pongas inicio_cancion + duracion por encima de la duración de la canción.
@@ -82,11 +85,56 @@ def _resumen(clips, analisis, peticion, formato, duracion, plan_actual):
 
 
 def _extraer_json(texto):
-    texto = re.sub(r"^```(json)?|```$", "", texto.strip(), flags=re.M)
+    texto = re.sub(r"^```(json)?|```$", "", (texto or "").strip(), flags=re.M)
     ini, fin = texto.find("{"), texto.rfind("}")
     if ini < 0 or fin < 0:
         raise ValueError("La IA no devolvió JSON")
-    return json.loads(texto[ini:fin + 1])
+    bloque = texto[ini:fin + 1]
+    try:
+        return json.loads(bloque)
+    except json.JSONDecodeError:
+        # Arreglos típicos: comentarios // al final de línea y comas sobrantes antes de } o ]
+        limpio = re.sub(r'(?m)\s//[^"\n]*$', "", bloque)
+        limpio = re.sub(r",\s*([}\]])", r"\1", limpio)
+        return json.loads(limpio)
+
+
+LOGS = Path(__file__).resolve().parent.parent / "logs"
+
+
+def _log(titulo, texto):
+    """Guarda las últimas respuestas de la IA para poder ver qué falló."""
+    try:
+        LOGS.mkdir(exist_ok=True)
+        f = LOGS / "ia_respuestas.txt"
+        previo = f.read_text(encoding="utf-8")[-40000:] if f.exists() else ""
+        f.write_text(previo + f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} · {titulo} =====\n{texto}\n",
+                     encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _pedir_json(sistema, contenido, max_tokens):
+    """Llama a Claude y devuelve el JSON. Si viene mal, le enseña el error y le pide que lo corrija una vez."""
+    import anthropic
+    cliente = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"].strip())
+    mensajes = [{"role": "user", "content": contenido}]
+    error = None
+    for intento in (1, 2):
+        resp = cliente.messages.create(model=MODELO, max_tokens=max_tokens, system=sistema, messages=mensajes)
+        texto = "".join(b.text for b in resp.content if getattr(b, "type", "") == "text")
+        _log(f"intento {intento} · stop_reason={resp.stop_reason}", texto)
+        try:
+            return _extraer_json(texto)
+        except (ValueError, json.JSONDecodeError) as e:
+            error = e
+            aviso = (f"Tu respuesta no es JSON válido ({e}). "
+                     + ("Se cortó por longitud: sé más breve. " if resp.stop_reason == "max_tokens" else "")
+                     + "Responde SOLO con el objeto JSON completo y corregido: sin texto alrededor, "
+                       "sin comentarios, sin ``` y solo con números en los campos numéricos.")
+            mensajes += [{"role": "assistant", "content": texto.strip() or "(respuesta vacía)"},
+                         {"role": "user", "content": aviso}]
+    raise ValueError(f"La IA no devolvió un JSON válido tras 2 intentos ({error})")
 
 
 def _hex(v, defecto):
@@ -207,7 +255,6 @@ def elegir_momentos(momentos, clips, cortes, peticion, formato, evitar=None):
     momentos: [{"id", "clip", "t", "img"}]   cortes: [{"corte", "dura", "letra"}]
     """
     import base64
-    import anthropic
     contenido = [{"type": "text", "text":
                   f"Formato del vídeo final: {formato}. Petición del usuario: {peticion or '(ninguna: que quede atractivo)'}.\n"
                   f"Momentos disponibles ({len(momentos)}):"}]
@@ -221,10 +268,7 @@ def elegir_momentos(momentos, clips, cortes, peticion, formato, evitar=None):
         texto += ("\nEl usuario ha pedido otra combinación: usa momentos distintos de estos siempre que puedas: "
                   + json.dumps(sorted(set(evitar))))
     contenido.append({"type": "text", "text": texto})
-    cliente = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"].strip())
-    resp = cliente.messages.create(model=MODELO, max_tokens=1500, system=SISTEMA_MONTADOR,
-                                   messages=[{"role": "user", "content": contenido}])
-    bruto = _extraer_json("".join(b.text for b in resp.content if getattr(b, "type", "") == "text"))
+    bruto = _pedir_json(SISTEMA_MONTADOR, contenido, 1500)
     descartar = set()
     for x in bruto.get("descartar") or []:
         try:
@@ -280,16 +324,16 @@ def planificar(clips, analisis, peticion, formato, duracion, plan_actual=None):
             return validar(plan_actual, clips, analisis), "sin_ia"
         plan = validar(plan_automatico(clips, analisis, duracion), clips, analisis)
         return validar(ajustar_a_frases(plan, analisis), clips, analisis), "sin_ia"
-    import anthropic
-    cliente = anthropic.Anthropic(api_key=clave)
-    resp = cliente.messages.create(
-        model=MODELO,
-        max_tokens=2000,
-        system=SISTEMA,
-        messages=[{"role": "user", "content": _resumen(clips, analisis, peticion, formato, duracion, plan_actual)}],
-    )
-    texto = "".join(b.text for b in resp.content if getattr(b, "type", "") == "text")
-    bruto = _extraer_json(texto)
+    try:
+        bruto = _pedir_json(SISTEMA, _resumen(clips, analisis, peticion, formato, duracion, plan_actual), 3000)
+    except Exception as e:  # noqa: BLE001 - mejor un vídeo automático que un error
+        _log("ERROR plan", repr(e))
+        if plan_actual:
+            raise RuntimeError(f"La IA no pudo aplicar el cambio ({e}). Prueba a escribirlo de otra forma.") from e
+        plan = validar(plan_automatico(clips, analisis, duracion), clips, analisis)
+        plan = validar(ajustar_a_frases(plan, analisis), clips, analisis)
+        plan["explicacion"] = f"La IA falló ({str(e)[:120]}), así que he usado el montaje automático."
+        return plan, "sin_ia"
     if duracion and not plan_actual:
         bruto["duracion"] = duracion  # lo que pide el usuario manda
     plan = validar(bruto, clips, analisis, base=plan_actual)

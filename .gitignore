@@ -10,3 +10,4 @@ videos/*
 !videos/.gitkeep
 audios/*
 !audios/.gitkeep
+logs/

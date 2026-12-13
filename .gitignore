@@ -4,3 +4,9 @@ proyectos/
 modelos/
 __pycache__/
 *.pyc
+
+# Material propio (no subir a GitHub)
+videos/*
+!videos/.gitkeep
+audios/*
+!audios/.gitkeep

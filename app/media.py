@@ -86,22 +86,34 @@ def analizar_tramos(ruta, max_muestras=240):
                     if fr.time is not None:
                         ft = round(float(fr.time), 2)
                         if ft not in vistos:
-                            vistos[ft] = fr.reformat(width=32, height=18, format="gray").to_ndarray().astype(np.float32)
+                            vistos[ft] = fr.reformat(width=96, height=54, format="gray").to_ndarray().astype(np.float32)
                     break
             except (av.error.FFmpegError, StopIteration):  # tramo corrupto: seguimos
                 pass
             t += paso
     if not vistos:
         return None
-    tiempos, luz, contraste, mov = [], [], [], []
+    tiempos, luz, contraste, mov, cartela = [], [], [], [], []
     prev = None
-    for ft, img in sorted(vistos.items()):
+    for ft, grande in sorted(vistos.items()):
+        img = grande.reshape(18, 3, 32, 3).mean(axis=(1, 3))  # 32x18 para luz, contraste y movimiento
         tiempos.append(ft)
         luz.append(round(float(img.mean()), 1))
         contraste.append(round(float(img.std()), 1))
         mov.append(round(float(np.abs(img - prev).mean()), 1) if prev is not None else 0.0)
+        # Cartela: casi todo negro con texto muy claro encima (títulos, créditos sobre negro)
+        cartela.append(bool((grande < 20).mean() >= 0.75 and (grande > 170).mean() >= 0.03))
         prev = img
-    return {"t": tiempos, "luz": luz, "contraste": contraste, "mov": mov}
+    return {"v": 2, "t": tiempos, "luz": luz, "contraste": contraste, "mov": mov, "cartela": cartela}
+
+
+def miniatura_momento(ruta, segundo, destino, ancho=320):
+    """JPEG pequeño de un instante del clip, para enseñárselo a la IA."""
+    if Path(destino).exists():
+        return destino
+    _run(["ffmpeg", "-y", "-v", "error", "-ss", f"{segundo:.3f}", "-i", str(ruta),
+          "-frames:v", "1", "-vf", f"scale={ancho}:-2", "-q:v", "5", str(destino)])
+    return destino
 
 
 def miniatura(ruta, destino, segundo=0.5):

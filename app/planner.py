@@ -171,6 +171,77 @@ def plan_automatico(clips, analisis, duracion):
     return plan
 
 
+SISTEMA_MONTADOR = """Eres el montador de un editor de vídeo para Reels y TikTok.
+Ves fotogramas («momentos») de los clips del usuario y la lista de cortes del vídeo final, con la frase
+de la canción que suena en cada corte. Cada momento marca dónde EMPIEZA un trozo: el trozo dura lo que
+dure su corte a partir de ese instante.
+
+PROHIBIDO usar momentos con créditos, títulos, nombres de actores, logotipos o marcas de agua grandes,
+pantallas finales de YouTube («subscribe», «watch more», fichas de vídeos), cartelas o cualquier texto
+sobreimpreso. Pon sus ids en "descartar" (aunque no los fueras a usar).
+
+Asigna un momento a cada corte, en orden, para que:
+1. Los planos tengan sentido entre sí: continuidad (mismo personaje, acción o ambiente seguidos),
+   y una progresión clara (presentación → tensión → clímax al final), no planos sueltos al azar.
+2. Cuando la letra de un corte hable de algo que se pueda ver o de una emoción, el plano lo refleje,
+   de forma literal o metafórica (p. ej. «ciudad» → calle; «caída» → alguien cayendo; rabia → golpe).
+3. Respeta lo que pida el usuario aunque contradiga estas reglas.
+4. No repitas un momento salvo que haya más cortes que momentos.
+5. Si el vídeo final es vertical, se recorta el centro de la imagen: prefiere momentos con lo
+   importante en el centro.
+
+Devuelve SOLO un objeto JSON (sin texto alrededor, sin ```):
+{"asignacion": [id del momento para el corte 1, id para el corte 2, ...],
+ "descartar": [ids de momentos con texto, créditos o logos],
+ "explicacion": "1-2 frases en español contando la idea del montaje"}
+La lista "asignacion" debe tener exactamente un id por corte."""
+
+
+def hay_ia():
+    return bool(os.environ.get("ANTHROPIC_API_KEY", "").strip())
+
+
+def elegir_momentos(momentos, clips, cortes, peticion, formato, evitar=None):
+    """Le enseña a Claude las miniaturas y la letra de cada corte; devuelve (ids por corte, explicación).
+
+    momentos: [{"id", "clip", "t", "img"}]   cortes: [{"corte", "dura", "letra"}]
+    """
+    import base64
+    import anthropic
+    contenido = [{"type": "text", "text":
+                  f"Formato del vídeo final: {formato}. Petición del usuario: {peticion or '(ninguna: que quede atractivo)'}.\n"
+                  f"Momentos disponibles ({len(momentos)}):"}]
+    for m in momentos:
+        nombre = clips[m["clip"]].get("nombre", f"clip {m['clip'] + 1}")
+        contenido.append({"type": "text", "text": f"Momento {m['id']} · clip {m['clip'] + 1} «{nombre}» · segundo {m['t']:.1f}"})
+        datos = base64.b64encode(open(m["img"], "rb").read()).decode()
+        contenido.append({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": datos}})
+    texto = "Cortes del vídeo final, en orden:\n" + json.dumps(cortes, ensure_ascii=False)
+    if evitar:
+        texto += ("\nEl usuario ha pedido otra combinación: usa momentos distintos de estos siempre que puedas: "
+                  + json.dumps(sorted(set(evitar))))
+    contenido.append({"type": "text", "text": texto})
+    cliente = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"].strip())
+    resp = cliente.messages.create(model=MODELO, max_tokens=1500, system=SISTEMA_MONTADOR,
+                                   messages=[{"role": "user", "content": contenido}])
+    bruto = _extraer_json("".join(b.text for b in resp.content if getattr(b, "type", "") == "text"))
+    descartar = set()
+    for x in bruto.get("descartar") or []:
+        try:
+            descartar.add(int(x))
+        except (TypeError, ValueError):
+            pass
+    validos = {m["id"] for m in momentos} - descartar
+    ids = []
+    for x in (bruto.get("asignacion") or [])[:len(cortes)]:
+        try:
+            ids.append(int(x) if int(x) in validos else None)
+        except (TypeError, ValueError):
+            ids.append(None)
+    ids += [None] * (len(cortes) - len(ids))  # los que falten los rellena el selector automático
+    return ids, str(bruto.get("explicacion", ""))[:500], sorted(descartar)
+
+
 def ajustar_a_frases(plan, analisis):
     """Mueve el inicio y el final de la canción para que coincidan con frases de la letra.
 

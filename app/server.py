@@ -189,8 +189,8 @@ def actualizar(pid: str, datos: dict):
 
 def _analizar_tramos(clip):
     """Guarda en el clip qué partes son negras, planas o con acción (ver montaje._Selector)."""
-    if "tramos" in clip:
-        return False
+    if (clip.get("tramos") or {}).get("v") == 2 or ("tramos" in clip and clip["tramos"] is None):
+        return False  # ya analizado con la versión actual (o no se pudo analizar)
     try:
         clip["tramos"] = media.analizar_tramos(clip["ruta"])
     except Exception as e:  # noqa: BLE001 - si falla, el montaje usa el método antiguo
@@ -200,7 +200,8 @@ def _analizar_tramos(clip):
 
 
 def _asegurar_tramos(p, progreso):
-    pendientes = [c for c in p["clips"] if "tramos" not in c]
+    pendientes = [c for c in p["clips"] if (c.get("tramos") or {}).get("v") != 2 and not
+                  ("tramos" in c and c["tramos"] is None)]
     for n, c in enumerate(pendientes):
         progreso(0.80, f"Buscando las mejores partes de los clips ({n + 1}/{len(pendientes)})")
         _analizar_tramos(c)
@@ -341,6 +342,50 @@ def _subtitulos_del_montaje(p, progreso):
     return transcribe.lineas_desde_palabras(palabras, max_pal)
 
 
+def _asignar_con_ia(p, plan, progreso, peticion="", evitar=None):
+    """La IA mira fotogramas de los clips y elige qué momento va en cada corte, según la letra."""
+    plan.pop("asignacion", None)
+    if not planner.hay_ia():
+        return
+    cortes = montaje.cortes_del_plan(plan, p["clips"], p["analisis"])
+    if not cortes or len(cortes) < 3:
+        return
+    momentos = montaje.candidatos_momentos(p["clips"])
+    if not momentos:
+        return
+    try:
+        carpeta = PROYECTOS / p["id"] / "momentos"
+        carpeta.mkdir(exist_ok=True)
+        for n, m in enumerate(momentos):
+            progreso(0.83, f"Preparando fotogramas para la IA ({n + 1}/{len(momentos)})")
+            clip = p["clips"][m["clip"]]
+            m["img"] = str(carpeta / f"{Path(clip['ruta']).stem}_{m['t']:.2f}.jpg")
+            media.miniatura_momento(clip["ruta"], m["t"], m["img"])
+        lineas = p["analisis"].get("lineas_cancion", []) if p.get("cancion") else []
+        ini = float(plan.get("inicio_cancion") or 0)
+        info = []
+        for n, (a, b) in enumerate(zip(cortes[:-1], cortes[1:])):
+            letra = " ".join(w["w"] for l in lineas for w in l.get("palabras", [])
+                             if w["t1"] > ini + a and w["t0"] < ini + b)
+            info.append({"corte": n + 1, "dura_s": round(b - a, 2), "letra": letra})
+        progreso(0.84, "La IA está mirando tus clips")
+        ids, explicacion, descartar = planner.elegir_momentos(momentos, p["clips"], info, peticion,
+                                                              p["formato"], evitar)
+    except Exception as e:  # noqa: BLE001 - si falla, el selector automático hace el trabajo
+        print(f"No pude elegir momentos con IA: {e}")
+        plan["explicacion"] = (plan.get("explicacion", "") + f" (La IA no pudo ver los clips: {str(e)[:150]})").strip()
+        return
+    por_id = {m["id"]: m for m in momentos}
+    for i in descartar:  # que tampoco los use el selector automático la próxima vez
+        if i in por_id:
+            c = p["clips"][por_id[i]["clip"]]
+            if por_id[i]["t"] not in c.setdefault("vetados", []):
+                c["vetados"].append(por_id[i]["t"])
+    plan["asignacion"] = [{"clip": por_id[i]["clip"], "t": por_id[i]["t"], "id": i} if i else {} for i in ids]
+    if explicacion:
+        plan["explicacion"] = (plan.get("explicacion", "") + " " + explicacion).strip()
+
+
 def _preparar_plan(p, plan):
     plan["formato"] = p["formato"]
     plan["segmentos"] = montaje.construir_segmentos(plan, p["clips"], p["analisis"])
@@ -364,6 +409,7 @@ def trabajo_crear(pid, peticion_cambio, progreso):
     plan, origen = planner.planificar(p["clips"], p["analisis"], peticion, p["formato"],
                                       float(p.get("duracion") or 0), plan_actual)
     anterior = p.get("plan") or {}
+    _asignar_con_ia(p, plan, progreso, peticion)
     plan = _preparar_plan(p, plan)
     p["plan"] = plan
     p["plan"]["origen"] = origen
@@ -404,6 +450,15 @@ def trabajo_remontar(pid, datos, progreso):
     _asegurar_tramos(p, progreso)
     plan = planner.validar({**p["plan"], **datos}, p["clips"], p["analisis"], base=p["plan"])
     anterior = p["plan"]
+    for k in ("semilla",):
+        if k in datos:
+            plan[k] = datos[k]
+    cambia_cortes = any(k in datos and datos[k] != anterior.get(k)
+                        for k in ("inicio_cancion", "duracion", "ritmo", "orden_clips"))
+    otra_combinacion = "semilla" in datos and datos["semilla"] != anterior.get("semilla")
+    if planner.hay_ia() and (cambia_cortes or otra_combinacion):
+        evitar = [a["id"] for a in anterior.get("asignacion") or [] if a.get("id")] if otra_combinacion else None
+        _asignar_con_ia(p, plan, progreso, p.get("peticion", ""), evitar)
     plan = _preparar_plan(p, plan)
     plan["origen"] = anterior.get("origen")
     p["plan"] = plan

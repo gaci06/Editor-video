@@ -20,7 +20,7 @@ y lo que el usuario pide. Devuelves SOLO un objeto JSON (sin texto alrededor, si
   "duracion": segundos del vídeo final,
   "encuadre": "llenar" (recorta para ocupar toda la pantalla) o "ajustar" (vídeo entero con fondo desenfocado),
   "orden_clips": [índices de clips en el orden en que deben aparecer; puedes omitir clips que no encajen],
-  "rangos_clips": [{"clip": índice, "desde": s, "hasta": s}]  (opcional, para usar solo una parte de un clip),
+  "rangos_clips": [{"clip": índice, "desde": s, "hasta": s}]  (casi siempre []: ver reglas),
   "ritmo": [{"hasta": segundo del vídeo final, "cada_beats": cada cuántos beats se corta en ese tramo}],
        (más cortes = más energía: 1-2 beats en partes intensas, 4-8 en partes tranquilas; sin canción usa {"cada_segundos": n} o [] para clips enteros)
   "subtitulos": true/false,
@@ -43,7 +43,9 @@ Reglas:
 - Ajusta el estilo a la canción: canción enérgica -> cortes rápidos, preset tiktok o palabra, colores intensos; balada -> cortes lentos, karaoke o frase, fade.
 - Si hay letra, colócala en un tramo donde haya letra que se entienda (salvo que pida otra cosa).
 - Nunca pongas inicio_cancion + duracion por encima de la duración de la canción.
-- Si te pasan un plan actual y una petición de cambio, modifica solo lo necesario y conserva el resto."""
+- Si te pasan un plan actual y una petición de cambio, modifica solo lo necesario y conserva el resto.
+- No ves las imágenes de los clips. El editor ya elige solo los mejores trozos de cada uno (evita negros, intros y créditos).
+  Por eso deja "rangos_clips" vacío salvo que el usuario pida un momento concreto de un clip (p. ej. «del clip 2 usa del minuto 1:20 al 1:35»)."""
 
 
 def _resumen(clips, analisis, peticion, formato, duracion, plan_actual):
